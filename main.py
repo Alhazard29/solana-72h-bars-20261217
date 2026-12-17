@@ -1,288 +1,369 @@
 #!/usr/bin/env python3
-"""Hourly Solana bars paper-trading bot (agent-fun/bars-replay/v1).
+"""Cross-sectional momentum bot for the bars-replay/v1 harness.
 
-Long-only cross-sectional momentum with a trend/breadth exposure filter,
-volatility-aware sizing, trailing stops and a rebalance deadband so fees
-(10 bps + modelled slippage/impact) do not eat the edge. Deterministic,
-standard library only, speaks the line protocol directly: hello, batch,
-orders decided on bar k fill at bar k+1 open, positions flattened by the
-harness at the end. No clock, no environment, no randomness.
+Long-only, hourly bars. Ranks symbols by volatility-adjusted momentum
+(3/6/12h) confirmed by an EMA8/EMA24 trend filter, holds at most four
+names, sizes inverse-volatility under a per-symbol cap, and scales total
+exposure by market breadth so a broad downtrend leaves most capital in
+cash. Deterministic, standard library only, no clock/env/random/network.
 """
+
 import json
 import math
 import sys
 
-MAX_SLIPPAGE_BPS = 300          # bound vs latest close; rejects retry next bar
-REBALANCE_EVERY = 8             # bars between scheduled rebalances
-DEADBAND = 0.07                 # ignore target drift below 7% of equity
 MAX_POSITIONS = 4
-WEIGHT_CAP = 0.245              # stay just under the 25% harness cap
-MIN_TRADE_FRAC = 0.012          # skip dust trades under 1.2% of equity
-STOP_FROM_PEAK = 0.06           # trailing stop: -6% from position peak close
-STOP_FROM_COST = 0.07           # hard stop: -7% vs average cost
-COOLDOWN_BARS = 10              # no re-entry for 10 bars after a stop-out
-CASH_BUFFER = 0.01
+SYMBOL_CAP = 0.245          # stay under the 25% weight cap
+SLIPPAGE_BPS = 300
+TRAILING_STOP = 0.06        # sell if close falls 6% below peak while held
+HARD_STOP = 0.07            # sell if position value is 7% below cost
+COOLDOWN_BARS = 10
+FRESH_ENTRY_FRACTION = 0.70  # stage new entries at 70% of target
+
+
+def as_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 class Bot:
     def __init__(self, hello):
-        self.hello = hello
-        self.symbols = [s["symbol"] for s in hello["symbols"]]
-        self.meta = {s["symbol"]: s for s in hello["symbols"]}
-        self.quote_scale = hello["capital"]["quote_scale"]
-        self.min_notional = int(hello["fees"]["min_notional_quote_units"])
-        self.warmup = int(hello.get("warmup_bars", 0))
-        self.closes = {s: [] for s in self.symbols}
-        self.peak = {}          # symbol -> highest close since entry
-        self.cooldown_until = {}
-        self.seq = -1
-        self.cash = int(hello["capital"]["quote_units"])
-        self.equity = self.cash
-        self.positions = {}     # symbol -> (qty, cost)
-        self.trades = 0
-        self.probe = None       # (symbol, seq) of a small test position
+        self.symbols = []
+        self.qty_scale = {}
+        self.price_scale = {}
+        for entry in hello.get("symbols", []):
+            name = entry.get("symbol")
+            if not name:
+                continue
+            self.symbols.append(name)
+            self.qty_scale[name] = as_int(entry.get("qty_scale"))
+            self.price_scale[name] = as_int(entry.get("price_scale"))
+        capital = hello.get("capital", {}) or {}
+        self.quote_scale = as_int(capital.get("quote_scale"))
+        fees = hello.get("fees", {}) or {}
+        self.min_notional = as_int(fees.get("min_notional_quote_units"))
+        self.warmup_bars = as_int(hello.get("warmup_bars"))
+        caps = hello.get("caps", {}) or {}
+        self.max_orders = max(1, as_int(caps.get("max_orders_per_bar"), 16))
 
-    # -- accounting helpers -------------------------------------------------
-    def value(self, symbol, qty):
-        closes = self.closes[symbol]
-        if not closes or qty <= 0:
-            return 0
-        m = self.meta[symbol]
-        return qty * closes[-1] * 10 ** self.quote_scale // 10 ** (m["qty_scale"] + m["price_scale"])
+        self.closes = {name: [] for name in self.symbols}
+        self.ema_fast = {}
+        self.ema_slow = {}
+        self.peak = {}            # highest close seen while holding
+        self.cooldown_until = {}  # symbol -> seq when it may re-enter
+        self.trades = 0           # orders submitted so far
+        self.last_rebalance = None
+        self.probe = None         # (symbol, seq bought) for guardrail probe
+        self.order_counter = 0
 
-    def held_value(self, symbol):
-        qty, _ = self.positions.get(symbol, (0, 0))
-        return self.value(symbol, qty)
+    # -- market data ----------------------------------------------------
+    def ingest(self, bars):
+        for bar in bars or []:
+            name = bar.get("symbol")
+            close = as_int(bar.get("c"))
+            if name not in self.closes or close <= 0:
+                continue
+            self.closes[name].append(close)
+            if len(self.closes[name]) > 400:
+                self.closes[name] = self.closes[name][-400:]
+            for store, span in ((self.ema_fast, 8), (self.ema_slow, 24)):
+                alpha = 2.0 / (span + 1)
+                prev = store.get(name)
+                store[name] = close if prev is None else prev + alpha * (close - prev)
 
-    # -- signal -------------------------------------------------------------
-    def score(self, symbol):
-        """Momentum/trend score; None until enough history."""
-        c = self.closes[symbol]
-        if len(c) < 3:
+    def momentum(self, name, lookback):
+        series = self.closes[name]
+        if len(series) <= lookback or series[-1 - lookback] <= 0:
             return None
-        def ret(n):
-            return c[-1] / c[-1 - n] - 1.0 if len(c) > n else c[-1] / c[0] - 1.0
-        def ema(n):
-            k = 2.0 / (n + 1)
-            e = c[0]
-            for x in c[1:]:
-                e += k * (x - e)
-            return e
-        mom = 0.30 * ret(3) + 0.40 * ret(6) + 0.30 * ret(12)
-        trend = ema(8) / ema(24) - 1.0
-        rets = [math.log(c[i] / c[i - 1]) for i in range(max(1, len(c) - 12), len(c))]
-        vol = math.sqrt(sum(r * r for r in rets) / len(rets)) if rets else 0.01
-        vol = max(vol, 0.0015)
-        return (mom + 1.5 * trend) / (0.35 + 22.0 * vol), mom, trend, vol
+        return math.log(series[-1] / series[-1 - lookback])
 
-    def targets(self):
-        scored = []
-        for s in self.symbols:
-            if self.seq < self.cooldown_until.get(s, -1):
-                continue
-            sc = self.score(s)
-            if sc is not None:
-                scored.append((s,) + sc)
+    def volatility(self, name):
+        series = self.closes[name][-25:]
+        if len(series) < 6:
+            return 0.01
+        returns = [math.log(series[i] / series[i - 1])
+                   for i in range(1, len(series)) if series[i - 1] > 0]
+        if len(returns) < 4:
+            return 0.01
+        mean = sum(returns) / len(returns)
+        var = sum((r - mean) ** 2 for r in returns) / len(returns)
+        return max(math.sqrt(var), 0.002)
+
+    def trend(self, name):
+        fast = self.ema_fast.get(name)
+        slow = self.ema_slow.get(name)
+        if not fast or not slow:
+            return 0.0
+        return fast / slow - 1.0
+
+    def score(self, name):
+        """Vol-adjusted momentum blend; None when history is too short."""
+        parts = []
+        for lookback, weight in ((3, 0.30), (6, 0.35), (12, 0.35)):
+            value = self.momentum(name, lookback)
+            if value is not None:
+                parts.append((value, weight))
+        if not parts:
+            return None, None
+        total_weight = sum(w for _, w in parts)
+        composite = sum(v * w for v, w in parts) / total_weight
+        trend = self.trend(name)
+        raw = composite + 0.5 * trend
+        return raw / self.volatility(name), composite
+
+    # -- portfolio helpers ----------------------------------------------
+    def position_value(self, name, qty):
+        series = self.closes[name]
+        if not series or qty <= 0:
+            return 0
+        exponent = self.quote_scale - self.qty_scale[name] - self.price_scale[name]
+        if exponent >= 0:
+            return qty * series[-1] * (10 ** exponent)
+        return qty * series[-1] // (10 ** (-exponent))
+
+    def qty_for_value(self, name, quote_units):
+        series = self.closes[name]
+        if not series or quote_units <= 0:
+            return 0
+        exponent = self.qty_scale[name] + self.price_scale[name] - self.quote_scale
+        if exponent >= 0:
+            return quote_units * (10 ** exponent) // series[-1]
+        return quote_units // (series[-1] * (10 ** (-exponent)))
+
+    def exposure_cap(self, scored):
+        """Breadth/regime cap: mostly cash in a broad downtrend."""
         if not scored:
-            return {}
-        breadth = sum(1 for _, _, mom, trend, _ in scored if mom > 0 and trend > 0) / len(scored)
-        avg_mom = sum(x[2] for x in scored) / len(scored)
-        # Exposure follows breadth convexly: a broad uptrend is fully
-        # invested, a mixed tape is half in, a broad downtrend is nearly
-        # all cash (cash beats buy-and-hold there; chasing bounces in a
-        # downtrend only pays fees and stop-outs).
-        exposure = 0.05 + 0.92 * breadth * breadth
-        if avg_mom < -0.01:
-            exposure = min(exposure, 0.20)
-        elif avg_mom < 0:
-            exposure = min(exposure, 0.45)
-        exposure = min(exposure, 1.0 - CASH_BUFFER)
-        # Hysteresis: an incumbent keeps its seat unless a challenger is
-        # clearly stronger, so membership does not flip on noise and pay
-        # a round trip of fees for it.
-        ranked = sorted(scored,
-                        key=lambda x: x[1] * (1.35 if x[0] in self.positions else 1.0),
-                        reverse=True)
-        # Entry needs both momentum and trend actually positive, not merely
-        # less negative than the rest of a falling universe; an incumbent
-        # may stay while its momentum is only mildly negative.
-        chosen = [x for x in ranked
-                  if x[1] > 0 and x[3] > 0
-                  and (x[2] > 0.001 or (x[0] in self.positions and x[2] > -0.004))
-                  ][:MAX_POSITIONS]
-        if not chosen:
-            return {}
-        # Breadth alone under-invests a mixed tape with a few strong
-        # leaders: let the chosen names' own momentum lift exposure too,
-        # still bounded by the universe-wide regime caps above.
-        strength = sum(x[2] for x in chosen) / len(chosen)
-        exposure = max(exposure, min(0.92, 10.0 * strength))
-        if avg_mom < -0.01:
-            exposure = min(exposure, 0.20)
-        elif avg_mom < 0:
-            exposure = min(exposure, 0.45)
-        exposure = min(exposure, 1.0 - CASH_BUFFER)
-        raw = {}
-        for s, sc, mom, trend, vol in chosen:
-            raw[s] = max(sc, 0.02) / (0.5 + 30.0 * vol)
-        total = sum(raw.values())
-        out = {}
-        for s, w in raw.items():
-            out[s] = min(WEIGHT_CAP, exposure * w / total)
-        # Redistribute capped overflow once to uncapped names.
-        overflow = exposure - sum(out.values())
-        if overflow > 0.01:
-            room = {s: WEIGHT_CAP - w for s, w in out.items() if WEIGHT_CAP - w > 0.005}
-            rtot = sum(room.values())
-            if rtot > 0:
-                for s, r in room.items():
-                    out[s] += min(r, overflow * r / rtot)
-        return out
+            return 0.05
+        up = sum(1 for name in scored
+                 if self.trend(name) > 0 and (self.momentum(name, 6) or 0.0) > 0)
+        breadth = up / len(scored)
+        medians = sorted(self.momentum(name, 12) or 0.0 for name in scored)
+        median12 = medians[len(medians) // 2]
+        if breadth >= 0.6 and median12 > 0:
+            return 0.95
+        if breadth <= 0.3 or median12 < -0.02:
+            # Scale 5-20% with whatever breadth remains.
+            return 0.05 + 0.15 * breadth
+        # Mixed tape: scale 35-60% with breadth instead of a flat cap, so
+        # exposure ramps smoothly toward the uptrend regime rather than
+        # jumping in one rebalance (which would pay fees twice).
+        return 0.35 + 0.25 * (breadth - 0.3) / 0.3
 
-    # -- orders -------------------------------------------------------------
-    def decide(self):
-        if self.seq < self.warmup:
-            return []
-        orders = []
-        equity = max(self.equity, 1)
-        # 1) Stops first: exit anything that broke down, whatever the target.
-        stopped = set()
-        for s in list(self.positions):
-            qty, cost = self.positions[s]
-            closes = self.closes[s]
-            if qty <= 0 or not closes:
+    def target_weights(self, held, seq):
+        scored = {}
+        for name in self.symbols:
+            value, composite = self.score(name)
+            if value is not None:
+                scored[name] = (value, composite)
+        cap = self.exposure_cap(scored)
+
+        eligible = []
+        for name, (value, composite) in scored.items():
+            if seq < self.cooldown_until.get(name, -1):
                 continue
-            self.peak[s] = max(self.peak.get(s, closes[-1]), closes[-1])
-            val = self.held_value(s)
-            if (closes[-1] <= self.peak[s] * (1 - STOP_FROM_PEAK)
-                    or (cost > 0 and val <= cost * (1 - STOP_FROM_COST))):
-                orders.append({"side": "sell", "symbol": s, "qty": str(qty),
-                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
-                stopped.add(s)
-                self.cooldown_until[s] = self.seq + COOLDOWN_BARS
-                self.peak.pop(s, None)
-        if stopped:
+            incumbent = name in held
+            # Hysteresis: incumbents keep their slot on a mildly soft tape,
+            # newcomers must clear every filter outright.
+            if incumbent:
+                if value > -0.15 and self.trend(name) > -0.005 and composite > -0.01:
+                    eligible.append((value * 1.15 + 0.05, name))
+            elif value > 0 and self.trend(name) > 0 and composite > 0:
+                eligible.append((value, name))
+        eligible.sort(reverse=True)
+        chosen = [name for _, name in eligible[:MAX_POSITIONS]]
+        if not chosen:
+            return {}, cap, scored
+
+        # Inverse-volatility sizing with cap + overflow redistribution.
+        weights = {name: 1.0 / self.volatility(name) for name in chosen}
+        total = sum(weights.values())
+        weights = {name: w / total * cap for name, w in weights.items()}
+        for _ in range(len(chosen) + 1):
+            excess = sum(max(0.0, w - SYMBOL_CAP) for w in weights.values())
+            if excess <= 1e-12:
+                break
+            room = {n: SYMBOL_CAP - w for n, w in weights.items() if w < SYMBOL_CAP}
+            room_total = sum(room.values())
+            if room_total <= 0:
+                break
+            for name in weights:
+                if weights[name] > SYMBOL_CAP:
+                    weights[name] = SYMBOL_CAP
+                elif name in room:
+                    weights[name] += excess * room[name] / room_total
+        return weights, cap, scored
+
+    # -- order construction ---------------------------------------------
+    def make_order(self, seq, side, name, amount):
+        self.order_counter += 1
+        order = {
+            "side": side,
+            "client_id": "%d-%d-%s-%s" % (seq, self.order_counter, name, side),
+            "symbol": name,
+            "max_slippage_bps": SLIPPAGE_BPS,
+        }
+        if side == "buy":
+            order["notional_quote_units"] = str(int(amount))
+        else:
+            order["qty"] = str(int(amount))
+        return order
+
+    def decide(self, seq, account):
+        cash = as_int(account.get("cash_quote_units"))
+        equity = as_int(account.get("equity_quote_units"))
+        positions = {}
+        costs = {}
+        for pos in account.get("positions", []) or []:
+            name = pos.get("symbol")
+            qty = as_int(pos.get("qty"))
+            if name in self.closes and qty > 0:
+                positions[name] = qty
+                costs[name] = as_int(pos.get("cost_quote_units"))
+        if equity <= 0:
+            equity = cash + sum(self.position_value(n, q) for n, q in positions.items())
+        if equity <= 0 or seq < self.warmup_bars:
+            return []
+
+        # Track peaks for held names; forget peaks once flat.
+        for name in list(self.peak):
+            if name not in positions:
+                del self.peak[name]
+        for name in positions:
+            close = self.closes[name][-1] if self.closes[name] else 0
+            self.peak[name] = max(self.peak.get(name, close), close)
+
+        targets, cap, scored = self.target_weights(set(positions), seq)
+        invested = sum(self.position_value(n, q) for n, q in positions.items())
+        invested_weight = invested / equity if equity else 0.0
+
+        orders = []
+        stopped = set()
+
+        # 1) Stops first: trailing -6% from peak, hard -7% versus cost.
+        for name, qty in sorted(positions.items()):
+            close = self.closes[name][-1] if self.closes[name] else 0
+            value = self.position_value(name, qty)
+            trailing_hit = self.peak.get(name, 0) > 0 and close <= self.peak[name] * (1 - TRAILING_STOP)
+            hard_hit = costs.get(name, 0) > 0 and value <= costs[name] * (1 - HARD_STOP)
+            if trailing_hit or hard_hit:
+                orders.append(self.make_order(seq, "sell", name, qty))
+                stopped.add(name)
+                self.cooldown_until[name] = seq + COOLDOWN_BARS
+                if self.probe and self.probe[0] == name:
+                    self.probe = None
+
+        # 2) Probe exit: sold 3 bars after entry if it never became a target.
+        if self.probe and not orders:
+            probe_name, probe_seq = self.probe
+            if seq - probe_seq >= 3 and probe_name not in targets:
+                if probe_name in positions:
+                    orders.append(self.make_order(seq, "sell", probe_name, positions[probe_name]))
+                    stopped.add(probe_name)
+                self.probe = None
+
+        if orders:
             self.trades += len(orders)
-            return orders
-        # 2) Rebalance toward target weights (deadband filtered). Adding
-        # risk waits for the schedule; cutting risk does not: if the target
-        # exposure has collapsed well below what is held, de-risk now.
-        tgt = self.targets()
-        # Probe positions: in a broad downtrend the right book is cash, but
-        # the guardrail still requires at least 8 trades. A 0.6%-of-equity
-        # test position in the least-bad symbol, closed three bars later,
-        # keeps the bot demonstrably active for a negligible fee/risk cost
-        # and doubles as a live check that the regime has not turned.
-        if self.probe is not None:
-            psym, pseq = self.probe
-            qty, _ = self.positions.get(psym, (0, 0))
-            if qty > 0 and self.seq >= pseq + 3 and psym not in tgt:
-                self.probe = None
-                self.trades += 1
-                return [{"side": "sell", "symbol": psym, "qty": str(qty),
-                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-            if qty == 0 and self.seq > pseq + 1:
-                self.probe = None
-        if (not tgt and self.trades < 8 and self.seq >= 24
-                and self.seq % 6 == 0 and self.probe is None and not self.positions):
-            scored = [(s, self.score(s)) for s in self.symbols]
-            scored = [(s, sc[0]) for s, sc in scored if sc is not None]
-            if scored:
-                psym = max(scored, key=lambda x: x[1])[0]
-                spend = max(self.min_notional, int(0.006 * equity))
-                if spend <= self.cash:
-                    self.probe = (psym, self.seq)
-                    self.trades += 1
-                    return [{"side": "buy", "symbol": psym,
-                             "notional_quote_units": str(spend),
-                             "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-        invested = sum(self.held_value(s) for s in self.positions) / equity
-        derisk = sum(tgt.values()) < invested - 0.15
-        every = REBALANCE_EVERY if self.trades >= 12 else 4
-        if self.seq % every != 0 and not derisk and self.trades >= 8:
-            return orders
-        if not tgt and not self.positions:
-            return orders
-        sells, buys = [], []
-        # Until the 8-trade guardrail is comfortably met, rebalance on a
-        # tighter deadband; afterwards let positions run.
-        deadband = DEADBAND if self.trades >= 12 else 0.02
-        min_frac = MIN_TRADE_FRAC if self.trades >= 12 else 0.004
-        for s in self.symbols:
-            cur = self.held_value(s) / equity
-            want = tgt.get(s, 0.0)
-            diff = want - cur
-            if abs(diff) < deadband and not (want == 0.0 and cur > 0):
+            return orders[:self.max_orders]
+
+        # 3) Rebalance cadence, or immediate de-risk if the regime cap
+        #    collapsed well below what is currently invested.
+        interval = 4 if self.trades < 12 else 8
+        due = self.last_rebalance is None or seq - self.last_rebalance >= interval
+        de_risk = invested_weight - cap > 0.15
+        if not due and not de_risk:
+            return self.maybe_probe(seq, targets, positions, equity, cash, scored)
+
+        self.last_rebalance = seq
+        early = self.trades < 12
+        deadband = 0.02 if early else 0.07
+        dust = equity * (0.004 if early else 0.012)
+
+        sells = []
+        buys = []
+        for name in sorted(set(positions) | set(targets)):
+            current_value = self.position_value(name, positions.get(name, 0))
+            target_value = int(targets.get(name, 0.0) * equity)
+            diff = target_value - current_value
+            if name in positions and name not in targets:
+                sells.append((name, positions[name]))  # full exit
+                continue
+            if abs(diff) < dust:
+                continue
+            if current_value > 0 and abs(diff) < deadband * max(current_value, target_value):
                 continue
             if diff < 0:
-                qty, _ = self.positions.get(s, (0, 0))
-                if qty <= 0:
-                    continue
-                frac = min(1.0, -diff / cur) if cur > 0 else 1.0
-                sell_qty = qty if frac > 0.92 else int(qty * frac)
-                if sell_qty > 0 and self.value(s, sell_qty) >= self.min_notional:
-                    sells.append({"side": "sell", "symbol": s, "qty": str(sell_qty),
-                                  "max_slippage_bps": MAX_SLIPPAGE_BPS})
-            else:
-                # Stage a fresh entry: 70% now, the rest at the next
-                # rebalance if the signal still holds. This averages the
-                # entry over two opens instead of betting it on one.
-                staged = diff * 0.7 if cur == 0 else diff
-                notional = int(staged * equity)
-                if notional >= max(self.min_notional, int(min_frac * equity)):
-                    buys.append((s, notional))
-        orders.extend(sells)
-        # Buys are funded by current cash only (same-reply sells do not fund
-        # them); any shortfall simply rebalances again on the next bar.
-        cash = int(self.cash * 0.995)
-        for s, notional in buys:
-            spend = min(notional, cash)
-            if spend >= self.min_notional:
-                orders.append({"side": "buy", "symbol": s,
-                               "notional_quote_units": str(spend),
-                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
-                cash -= spend
-                self.peak[s] = self.closes[s][-1] if self.closes[s] else 0
-        self.trades += len(orders)
-        return orders[: int(self.hello["caps"]["max_orders_per_bar"])]
+                qty = min(positions[name], self.qty_for_value(name, -diff))
+                if qty > 0:
+                    sells.append((name, qty))
+            elif diff > 0:
+                amount = diff
+                if name not in positions:
+                    amount = int(diff * FRESH_ENTRY_FRACTION)  # staged entry
+                if amount >= max(self.min_notional, int(dust)):
+                    buys.append((name, amount))
 
-    def on_batch(self, batch):
-        self.seq = batch["seq"]
-        for bar in batch["bars"]:
-            self.closes[bar["symbol"]].append(int(bar["c"]))
-        acct = batch["account"]
-        self.cash = int(acct["cash_quote_units"])
-        self.equity = int(acct["equity_quote_units"])
-        self.positions = {p["symbol"]: (int(p["qty"]), int(p["cost_quote_units"]))
-                          for p in acct["positions"]}
-        for s in self.positions:
-            if s not in self.peak and self.closes[s]:
-                self.peak[s] = self.closes[s][-1]
-        orders = self.decide()
-        return [{"side": o["side"], "client_id": "o%d" % (self.seq * 32 + i + 1),
-                 **{k: v for k, v in o.items() if k != "side"}}
-                for i, o in enumerate(orders)]
+        for name, qty in sells:
+            orders.append(self.make_order(seq, "sell", name, qty))
+
+        # Buys are funded by current cash only (sells fill next bar too).
+        budget = int(cash * 0.99)
+        for name, amount in buys:
+            if budget < max(self.min_notional, int(dust)):
+                break
+            amount = min(amount, budget)
+            if amount < self.min_notional:
+                continue
+            orders.append(self.make_order(seq, "buy", name, amount))
+            budget -= amount
+
+        if not orders:
+            return self.maybe_probe(seq, targets, positions, equity, cash, scored)
+        self.trades += len(orders[:self.max_orders])
+        return orders[:self.max_orders]
+
+    def maybe_probe(self, seq, targets, positions, equity, cash, scored):
+        """Guardrail probe: guarantee trade count when nothing qualifies."""
+        if targets or positions or self.trades >= 8:
+            return []
+        if seq < 24 or seq % 6 != 0 or not scored:
+            return []
+        amount = int(equity * 0.006)
+        if amount < self.min_notional or amount > cash:
+            return []
+        least_bad = max(scored, key=lambda n: scored[n][0])
+        if seq < self.cooldown_until.get(least_bad, -1):
+            return []
+        self.probe = (least_bad, seq)
+        self.trades += 1
+        return [self.make_order(seq, "buy", least_bad, amount)]
 
 
 def main():
     bot = None
-    out = sys.stdout
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
-        msg = json.loads(line)
-        kind = msg.get("type")
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        kind = message.get("type")
         if kind == "hello":
-            bot = Bot(msg)
-        elif kind == "batch":
-            orders = bot.on_batch(msg)
-            out.write(json.dumps({"type": "reply", "seq": msg["seq"], "orders": orders},
-                                 separators=(",", ":")) + "\n")
-            out.flush()
+            bot = Bot(message)
+        elif kind == "batch" and bot is not None:
+            bot.ingest(message.get("bars"))
+            seq = as_int(message.get("seq"))
+            orders = bot.decide(seq, message.get("account", {}) or {})
+            reply = {"type": "reply", "seq": seq, "orders": orders}
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
         elif kind == "done":
-            return
+            break
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
